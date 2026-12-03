@@ -16,7 +16,11 @@ fn add_tet(m: &mut PolyMesh, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
     let flip = (b - a).cross(c - a).dot(d - a) > 0.0;
     let tris = [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]];
     for t in tris {
-        let (i, j, k) = if flip { (t[0], t[2], t[1]) } else { (t[0], t[1], t[2]) };
+        let (i, j, k) = if flip {
+            (t[0], t[2], t[1])
+        } else {
+            (t[0], t[1], t[2])
+        };
         m.add_face(vec![base + i, base + j, base + k], 0, None);
     }
 }
@@ -53,7 +57,11 @@ fn loose_shell_mesh(n: usize) -> PolyMesh {
     };
     for k in 0..n {
         let (i, j, l) = (k % side, (k / side) % side, k / (side * side));
-        let o = Vec3::new(i as f64 + rnd() * 0.2, j as f64 + rnd() * 0.2, l as f64 + rnd() * 0.2);
+        let o = Vec3::new(
+            i as f64 + rnd() * 0.2,
+            j as f64 + rnd() * 0.2,
+            l as f64 + rnd() * 0.2,
+        );
         add_tet(
             &mut m,
             o,
@@ -78,13 +86,23 @@ fn overlap_check_is_near_linear_on_thousands_of_shells() {
     let t1 = Instant::now();
     let r2 = check_overlapping_components(&loose);
     let dt_loose = t1.elapsed().as_secs_f64();
-    assert_eq!(r2, OverlapCheck::Clear, "jittered grid shells do not overlap");
+    assert_eq!(
+        r2,
+        OverlapCheck::Clear,
+        "jittered grid shells do not overlap"
+    );
 
     println!("overlap_check: 8000 slivers {dt_sliver:.3}s, 6000 loose shells {dt_loose:.3}s");
     let sliver_limit = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
     let loose_limit = if cfg!(debug_assertions) { 5.0 } else { 1.0 };
-    assert!(dt_sliver < sliver_limit, "8000 slivers took {dt_sliver:.2}s (limit {sliver_limit:.1}s)");
-    assert!(dt_loose < loose_limit, "6000 loose shells took {dt_loose:.2}s (limit {loose_limit:.1}s)");
+    assert!(
+        dt_sliver < sliver_limit,
+        "8000 slivers took {dt_sliver:.2}s (limit {sliver_limit:.1}s)"
+    );
+    assert!(
+        dt_loose < loose_limit,
+        "6000 loose shells took {dt_loose:.2}s (limit {loose_limit:.1}s)"
+    );
 }
 
 #[test]
@@ -92,13 +110,22 @@ fn strict_eval_path_on_slivers_is_fast_and_ok() {
     let mut s = Scene::new();
     s.strict_manifold = true;
     let t0 = Instant::now();
-    let inv = s.set_part("m", sliver_mesh(4000)).expect("valid disjoint slivers pass strict");
+    let inv = s
+        .set_part("m", sliver_mesh(4000))
+        .expect("valid disjoint slivers pass strict");
     let obs = s.observe(0.0, None);
     let dt = t0.elapsed().as_secs_f64();
     assert_eq!(inv.components, 4000);
-    assert!(obs.warnings.iter().all(|w| !w.contains("overlap")), "{:?}", obs.warnings);
+    assert!(
+        obs.warnings.iter().all(|w| !w.contains("overlap")),
+        "{:?}",
+        obs.warnings
+    );
     let eval_limit = if cfg!(debug_assertions) { 15.0 } else { 2.0 };
-    assert!(dt < eval_limit, "strict set_part + observe on 4000 slivers took {dt:.2}s (limit {eval_limit:.1}s)");
+    assert!(
+        dt < eval_limit,
+        "strict set_part + observe on 4000 slivers took {dt:.2}s (limit {eval_limit:.1}s)"
+    );
 }
 
 #[test]
@@ -106,39 +133,107 @@ fn overlap_check_detects_crossing_contained_and_coplanar_shells() {
     // Crossing shells among thousands of clean ones.
     let mut m = loose_shell_mesh(3000);
     let o = Vec3::new(0.05, 0.05, 0.05);
-    add_tet(&mut m, o, o + Vec3::new(0.5, 0.05, 0.0), o + Vec3::new(0.1, 0.5, 0.05), o + Vec3::new(0.2, 0.2, 0.6));
-    assert!(has_overlapping_components(&m), "a shell crossing another must be reported");
+    add_tet(
+        &mut m,
+        o,
+        o + Vec3::new(0.5, 0.05, 0.0),
+        o + Vec3::new(0.1, 0.5, 0.05),
+        o + Vec3::new(0.2, 0.2, 0.6),
+    );
+    assert!(
+        has_overlapping_components(&m),
+        "a shell crossing another must be reported"
+    );
 
     // A small solid fully inside a large one (no triangle crossings at all).
     let mut big = PolyMesh::new();
-    add_tet(&mut big, Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0));
-    add_tet(&mut big, Vec3::new(1.0, 1.0, 1.0), Vec3::new(2.0, 1.0, 1.0), Vec3::new(1.0, 2.0, 1.0), Vec3::new(1.0, 1.0, 2.0));
-    assert_eq!(check_overlapping_components(&big), OverlapCheck::Overlap, "contained solid must be reported");
+    add_tet(
+        &mut big,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+    );
+    add_tet(
+        &mut big,
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(2.0, 1.0, 1.0),
+        Vec3::new(1.0, 2.0, 1.0),
+        Vec3::new(1.0, 1.0, 2.0),
+    );
+    assert_eq!(
+        check_overlapping_components(&big),
+        OverlapCheck::Overlap,
+        "contained solid must be reported"
+    );
 
     // Same two shells far apart: clear.
     let mut apart = PolyMesh::new();
-    add_tet(&mut apart, Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0));
-    add_tet(&mut apart, Vec3::new(21.0, 1.0, 1.0), Vec3::new(22.0, 1.0, 1.0), Vec3::new(21.0, 2.0, 1.0), Vec3::new(21.0, 1.0, 2.0));
+    add_tet(
+        &mut apart,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::new(0.0, 0.0, 10.0),
+    );
+    add_tet(
+        &mut apart,
+        Vec3::new(21.0, 1.0, 1.0),
+        Vec3::new(22.0, 1.0, 1.0),
+        Vec3::new(21.0, 2.0, 1.0),
+        Vec3::new(21.0, 1.0, 2.0),
+    );
     assert_eq!(check_overlapping_components(&apart), OverlapCheck::Clear);
 
     // Slivers with one crossing sliver: the dominant-frame retry must still see it.
     let mut sl = sliver_mesh(8000);
-    add_tet(&mut sl, Vec3::new(4.0, 6.0, -1.0), Vec3::new(4.2, 6.0, -1.0), Vec3::new(9.0, 2.0, 1.0), Vec3::new(4.0, 6.2, -1.0));
-    assert_eq!(check_overlapping_components(&sl), OverlapCheck::Overlap, "crossing sliver must be reported");
+    add_tet(
+        &mut sl,
+        Vec3::new(4.0, 6.0, -1.0),
+        Vec3::new(4.2, 6.0, -1.0),
+        Vec3::new(9.0, 2.0, 1.0),
+        Vec3::new(4.0, 6.2, -1.0),
+    );
+    assert_eq!(
+        check_overlapping_components(&sl),
+        OverlapCheck::Overlap,
+        "crossing sliver must be reported"
+    );
 
     // Two shells with overlapping coplanar faces (identical Z=0 base plane, overlapping interiors).
     let mut coplanar = PolyMesh::new();
-    add_tet(&mut coplanar, Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 2.0));
-    add_tet(&mut coplanar, Vec3::new(0.2, 0.2, 0.0), Vec3::new(1.5, 0.2, 0.0), Vec3::new(0.2, 1.5, 0.0), Vec3::new(0.2, 0.2, -1.5));
-    assert_eq!(check_overlapping_components(&coplanar), OverlapCheck::Overlap, "coplanar overlapping faces must be reported");
+    add_tet(
+        &mut coplanar,
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::new(0.0, 0.0, 2.0),
+    );
+    add_tet(
+        &mut coplanar,
+        Vec3::new(0.2, 0.2, 0.0),
+        Vec3::new(1.5, 0.2, 0.0),
+        Vec3::new(0.2, 1.5, 0.0),
+        Vec3::new(0.2, 0.2, -1.5),
+    );
+    assert_eq!(
+        check_overlapping_components(&coplanar),
+        OverlapCheck::Overlap,
+        "coplanar overlapping faces must be reported"
+    );
 
     // A valid closed shell (negative-volume inner cavity) stays clear.
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
-    let inv = s.shell("b", 0.2, false).expect("closed shell is a valid two-shell solid");
+    let inv = s
+        .shell("b", 0.2, false)
+        .expect("closed shell is a valid two-shell solid");
     assert_eq!(inv.components, 2);
-    assert_eq!(check_overlapping_components(s.get_part("b").unwrap()), OverlapCheck::Clear);
+    assert_eq!(
+        check_overlapping_components(s.get_part("b").unwrap()),
+        OverlapCheck::Clear
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -154,7 +249,8 @@ fn cut_resolves_small_cutter_in_large_part() {
         let mut s = Scene::new();
         s.strict_manifold = true;
         s.add_box("p", size, size, size, Vec3::ZERO).unwrap();
-        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z').unwrap();
+        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z')
+            .unwrap();
         let inv = s
             .boolean_parts("p", "c", BoolOp::Difference, false)
             .unwrap_or_else(|e| panic!("cut at ratio {size:e} must succeed: {e}"));
@@ -176,9 +272,14 @@ fn millimetre_plate_small_hole_is_clean() {
     s.strict_manifold = true;
     s.add_box("p", 500.0, 300.0, 4.0, Vec3::ZERO).unwrap();
     s.add_cyl("c", 0.5, 10.0, 32, Vec3::ZERO, 'z').unwrap();
-    let inv = s.boolean_parts("p", "c", BoolOp::Difference, false).unwrap();
+    let inv = s
+        .boolean_parts("p", "c", BoolOp::Difference, false)
+        .unwrap();
     assert_eq!(inv.genus, 1);
-    assert_eq!(inv.degenerate_faces, 0, "plate hole must not leave micro-sliver faces");
+    assert_eq!(
+        inv.degenerate_faces, 0,
+        "plate hole must not leave micro-sliver faces"
+    );
     assert!(!has_self_intersections(s.get_part("p").unwrap()));
 }
 
@@ -192,13 +293,20 @@ fn unresolvable_ratio_fails_loudly_never_silently() {
         // The tool is a needle a billion times longer than wide, which strict mode refuses as a
         // part of its own (negligible volume). The cut is what is under test, so strict goes on
         // once the tool exists.
-        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z').unwrap();
+        s.add_cyl("c", 1.0, 2.0 * size, 32, Vec3::ZERO, 'z')
+            .unwrap();
         s.strict_manifold = true;
         match s.boolean_parts("p", "c", BoolOp::Difference, false) {
-            Ok(inv) => assert_eq!(inv.genus, 1, "ratio {size:e}: OK result must contain the hole"),
+            Ok(inv) => assert_eq!(
+                inv.genus, 1,
+                "ratio {size:e}: OK result must contain the hole"
+            ),
             Err(e) => {
                 let msg = e.to_string();
-                assert!(!msg.contains("components overlap"), "ratio {size:e}: misleading error: {msg}");
+                assert!(
+                    !msg.contains("components overlap"),
+                    "ratio {size:e}: misleading error: {msg}"
+                );
             }
         }
     }
@@ -225,7 +333,10 @@ fn strict_rejects_single_shell_self_intersection() {
 
     let mut s = Scene::new();
     s.strict_manifold = true;
-    let err = s.set_part("p", m.clone()).expect_err("strict must reject a self-intersecting shell").to_string();
+    let err = s
+        .set_part("p", m.clone())
+        .expect_err("strict must reject a self-intersecting shell")
+        .to_string();
     assert!(err.contains("self-intersecting"), "{err}");
 
     // Non-strict keeps the part but must warn.
@@ -233,7 +344,11 @@ fn strict_rejects_single_shell_self_intersection() {
     loose.strict_manifold = false;
     loose.set_part("p", m).unwrap();
     let obs = loose.observe(0.0, None);
-    assert!(obs.warnings.iter().any(|w| w.contains("self-intersecting")), "{:?}", obs.warnings);
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("self-intersecting")),
+        "{:?}",
+        obs.warnings
+    );
 }
 
 #[test]
@@ -243,9 +358,15 @@ fn negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("p", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
-    let inv = s.extrude("p", &FaceSelector::Top, -0.5, None).expect("push the top face down by 0.5");
+    let inv = s
+        .extrude("p", &FaceSelector::Top, -0.5, None)
+        .expect("push the top face down by 0.5");
     assert!((inv.volume - 2.0).abs() < 1e-6, "vol {}", inv.volume);
-    assert!((inv.bbox_max[2] - 0.0).abs() < 1e-9, "top must now sit at z=0, got {}", inv.bbox_max[2]);
+    assert!(
+        (inv.bbox_max[2] - 0.0).abs() < 1e-9,
+        "top must now sit at z=0, got {}",
+        inv.bbox_max[2]
+    );
     assert!((inv.bbox_min[2] + 0.5).abs() < 1e-9);
     assert!(!has_self_intersections(s.get_part("p").unwrap()));
 
@@ -253,7 +374,10 @@ fn negative_extrude_cuts_a_pocket_instead_of_folding_walls() {
     let mut s2 = Scene::new();
     s2.strict_manifold = true;
     s2.add_box("p", 2.0, 2.0, 1.0, Vec3::ZERO).unwrap();
-    let err = s2.extrude("p", &FaceSelector::Top, -2.0, None).expect_err("extrude through the part").to_string();
+    let err = s2
+        .extrude("p", &FaceSelector::Top, -2.0, None)
+        .expect_err("extrude through the part")
+        .to_string();
     assert!(err.contains("extrude") && err.contains("-2"), "{err}");
 
     // Same rule without strict: the kernel op itself refuses.
@@ -270,18 +394,38 @@ fn tube_repeated_closing_and_foldback_paths() {
     use forma_core::primitives::make_tube;
     let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
     // Repeated point: same solid as the path without it.
-    let dup = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)], 0.1, 12, false, 1).unwrap();
+    let dup = make_tube(
+        &[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)],
+        0.1,
+        12,
+        false,
+        1,
+    )
+    .unwrap();
     let plain = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0)], 0.1, 12, false, 1).unwrap();
     assert_eq!(dup.verts.len(), plain.verts.len());
     assert!(!has_self_intersections(&dup));
     // End == start: a closed loop without caps (genus 1), not two overlapping end caps.
-    let ring = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 0.0)], 0.1, 12, false, 1).unwrap();
+    let ring = make_tube(
+        &[p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 0.0)],
+        0.1,
+        12,
+        false,
+        1,
+    )
+    .unwrap();
     let inv = MeshInvariants::compute(&ring);
-    assert!(inv.watertight && inv.genus == 1, "closed loop must be a torus-like shell: {inv:?}");
+    assert!(
+        inv.watertight && inv.genus == 1,
+        "closed loop must be a torus-like shell: {inv:?}"
+    );
     assert!(!has_self_intersections(&ring));
     // Fold-back tighter than the radius: named error.
     let err = make_tube(&[p(0.0, 0.0), p(1.0, 0.0), p(0.0, 0.05)], 0.2, 12, false, 1).unwrap_err();
-    assert!(err.starts_with("tube:") && err.contains("self-intersects"), "{err}");
+    assert!(
+        err.starts_with("tube:") && err.contains("self-intersects"),
+        "{err}"
+    );
     // All points identical.
     assert!(make_tube(&[p(1.0, 1.0), p(1.0, 1.0), p(1.0, 1.0)], 0.1, 12, false, 1).is_err());
     // Controls stay valid.
@@ -302,19 +446,33 @@ fn cut_or_intersect_with_empty_result_never_returns_a_skin() {
     use forma_core::boolean::{boolean_op, BoolOp};
     let a = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
     let same = boolean_op(&a, &a.clone(), BoolOp::Difference, None, 2).unwrap();
-    assert!(same.faces.is_empty(), "box minus itself is empty, got {} faces", same.faces.len());
+    assert!(
+        same.faces.is_empty(),
+        "box minus itself is empty, got {} faces",
+        same.faces.len()
+    );
     let bigger = forma_core::primitives::make_box(3.0, 3.0, 3.0, 1);
-    assert!(boolean_op(&a, &bigger, BoolOp::Difference, None, 2).unwrap().faces.is_empty());
+    assert!(boolean_op(&a, &bigger, BoolOp::Difference, None, 2)
+        .unwrap()
+        .faces
+        .is_empty());
     let mut touching = a.clone();
     touching.translate(Vec3::new(2.0, 0.0, 0.0));
     let t = boolean_op(&a, &touching, BoolOp::Intersect, None, 2).unwrap();
-    assert!(t.faces.is_empty(), "face-touching boxes share no volume, got {} faces", t.faces.len());
+    assert!(
+        t.faces.is_empty(),
+        "face-touching boxes share no volume, got {} faces",
+        t.faces.len()
+    );
 
     let mut s = Scene::new();
     s.strict_manifold = true;
     s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
     s.add_box("b", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
-    let err = s.boolean_parts("a", "b", BoolOp::Difference, true).expect_err("empty cut").to_string();
+    let err = s
+        .boolean_parts("a", "b", BoolOp::Difference, true)
+        .expect_err("empty cut")
+        .to_string();
     assert!(err.contains("empty result"), "{err}");
 }
 
@@ -329,13 +487,23 @@ fn inset_border_is_exactly_amount_wide_on_every_side() {
     // slopes from the face outline to it, so the pocket is a prismatoid.
     let mut s = Scene::new();
     s.strict_manifold = true;
-    s.add_box("p", 4.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 0.5)).unwrap();
+    s.add_box("p", 4.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 0.5))
+        .unwrap();
     let inv = s.inset("p", &FaceSelector::Top, 0.3, -0.5).unwrap();
     let expect_vol = 4.0 - 0.5 / 6.0 * (4.0 * 1.0 + 4.0 * (3.7 * 0.7) + 3.4 * 0.4);
-    assert!((inv.volume - expect_vol).abs() < 1e-9, "vol {} expected {expect_vol}", inv.volume);
+    assert!(
+        (inv.volume - expect_vol).abs() < 1e-9,
+        "vol {} expected {expect_vol}",
+        inv.volume
+    );
     let sec = s.section_z("p", 0.75).unwrap();
     // Halfway down the opening is 3.7 x 0.7 (wall area = 1.41).
-    assert!((sec.area - (4.0 - 3.7 * 0.7)).abs() < 1e-6, "wall area {} expected {}", sec.area, 4.0 - 3.7 * 0.7);
+    assert!(
+        (sec.area - (4.0 - 3.7 * 0.7)).abs() < 1e-6,
+        "wall area {} expected {}",
+        sec.area,
+        4.0 - 3.7 * 0.7
+    );
 
     // The inner face corners sit exactly 0.3 from both adjacent edges.
     let m = s.get_part("p").unwrap();
@@ -347,14 +515,25 @@ fn inset_border_is_exactly_amount_wide_on_every_side() {
         .collect();
     assert_eq!(inner.len(), 4);
     for p in inner {
-        assert!((p.x.abs() - 1.7).abs() < 1e-12 && (p.y.abs() - 0.2).abs() < 1e-12, "{p:?}");
+        assert!(
+            (p.x.abs() - 1.7).abs() < 1e-12 && (p.y.abs() - 0.2).abs() < 1e-12,
+            "{p:?}"
+        );
     }
 
     // Small positive inset amounts are preserved verbatim without silent clamping.
     let b = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
     let tiny = forma_core::ops::inset_faces(&b, &FaceSelector::Top, 1e-4, 0.0, 2).unwrap();
-    let max_x = tiny.faces.iter().filter(|f| f.has_tag("inner")).flat_map(|f| f.verts.iter().map(|&v| tiny.verts[v].x)).fold(0.0, f64::max);
-    assert!((max_x - (1.0 - 1e-4)).abs() < 1e-12, "inner corner x {max_x}");
+    let max_x = tiny
+        .faces
+        .iter()
+        .filter(|f| f.has_tag("inner"))
+        .flat_map(|f| f.verts.iter().map(|&v| tiny.verts[v].x))
+        .fold(0.0, f64::max);
+    assert!(
+        (max_x - (1.0 - 1e-4)).abs() < 1e-12,
+        "inner corner x {max_x}"
+    );
 }
 
 #[test]
@@ -363,7 +542,10 @@ fn inset_that_cannot_fit_or_is_not_positive_is_an_error() {
     let b = forma_core::primitives::make_box(4.0, 1.0, 1.0, 1);
     // 0.5 collapses the 1-wide face completely and must return an error.
     let err = forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.5, 0.0, 2).unwrap_err();
-    assert!(err.starts_with("inset:") && err.contains("does not fit") && err.contains("0.5"), "{err}");
+    assert!(
+        err.starts_with("inset:") && err.contains("does not fit") && err.contains("0.5"),
+        "{err}"
+    );
     assert!(forma_core::ops::inset_faces(&b, &FaceSelector::Top, 0.49, 0.0, 2).is_ok());
     for bad in [0.0, -0.1, f64::NAN, f64::INFINITY] {
         let e = forma_core::ops::inset_faces(&b, &FaceSelector::Top, bad, 0.0, 2).unwrap_err();
@@ -385,7 +567,9 @@ fn text3d_names_unsupported_characters() {
     for c in ["\u{e7}", "\u{e3}", "\u{f1}", "\u{20ac}"] {
         assert!(err.contains(c), "error must list {c}: {err}");
     }
-    assert!(make_text_3d("A!B", 0.5, 0.1, 1).unwrap_err().contains("'!'"));
+    assert!(make_text_3d("A!B", 0.5, 0.1, 1)
+        .unwrap_err()
+        .contains("'!'"));
     assert!(make_text_3d("AB", f64::NAN, 0.1, 1).is_err());
     assert!(make_text_3d("AB", 0.5, f64::INFINITY, 1).is_err());
 }
@@ -394,10 +578,71 @@ fn text3d_names_unsupported_characters() {
 fn revolve_rejects_negative_and_non_finite_radii() {
     use forma_core::primitives::make_revolve;
     let err = make_revolve(&[(0.0, 0.0), (1.0, 0.0), (-0.5, 1.0), (0.0, 1.0)], 32, 1).unwrap_err();
-    assert!(err.starts_with("revolve:") && err.contains("negative radius") && err.contains("point 2"), "{err}");
+    assert!(
+        err.starts_with("revolve:") && err.contains("negative radius") && err.contains("point 2"),
+        "{err}"
+    );
     assert!(make_revolve(&[(0.0, 0.0), (f64::NAN, 0.0), (0.5, 1.0)], 32, 1).is_err());
     assert!(make_revolve(&[(0.0, 0.0), (1.0, f64::INFINITY), (0.5, 1.0)], 32, 1).is_err());
     assert!(make_revolve(&[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)], 32, 1).is_ok());
+}
+
+#[test]
+fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    use forma_core::ops::shell_solid;
+    use forma_core::primitives::{make_box, make_sphere};
+    use forma_core::remesh::{bisect_mesh, remesh_voxel};
+
+    let b = make_box(2.0, 2.0, 2.0, 1);
+    let sp = make_sphere(1.25, 24, 16, 2);
+    let combined = boolean_op(&b, &sp, BoolOp::Union, Some("sp"), 3).unwrap();
+    let rem = remesh_voxel(&combined, 0.14, 4).unwrap();
+
+    // Previously failed strict manifold checks with NM=5..9 at offset=0.4 and NM=1/B=3 at offset=0.35.
+    for (offset, clear_inner) in [
+        (0.4, false),
+        (0.35, false),
+        (0.4, true),
+        (0.0, false),
+        (-0.4, true),
+    ] {
+        let cut = bisect_mesh(&rem, Vec3::Z, offset, clear_inner, 5).unwrap();
+        let inv = MeshInvariants::compute(&cut);
+        assert!(
+            inv.watertight
+                && inv.consistent_winding
+                && inv.non_manifold_edges == 0
+                && inv.boundary_edges == 0,
+            "remesh(0.14)|bisect(z={offset}, clear={clear_inner}) invalid: WT={} CW={} NM={} B={}",
+            inv.watertight,
+            inv.consistent_winding,
+            inv.non_manifold_edges,
+            inv.boundary_edges
+        );
+        assert!(inv.volume > 0.5, "unexpected tiny volume {}", inv.volume);
+    }
+
+    // Hollow shell bisect (multi-hole planar cap) and dual orthogonal bisect (quarter cutaway)
+    let hollow = shell_solid(&make_sphere(1.4, 24, 16, 1), 0.18, false, 2).unwrap();
+    let half_dome = bisect_mesh(&hollow, Vec3::Z, 0.0, false, 3).unwrap();
+    let hd_inv = MeshInvariants::compute(&half_dome);
+    assert!(
+        hd_inv.watertight && hd_inv.non_manifold_edges == 0 && hd_inv.boundary_edges == 0,
+        "hollow dome bisect invalid: {hd_inv:?}"
+    );
+    let quarter = bisect_mesh(&half_dome, Vec3::X, 0.0, false, 4).unwrap();
+    let q_inv = MeshInvariants::compute(&quarter);
+    assert!(
+        q_inv.watertight && q_inv.non_manifold_edges == 0 && q_inv.boundary_edges == 0,
+        "quarter dome bisect invalid: {q_inv:?}"
+    );
+    assert!(
+        (q_inv.volume - 0.5 * hd_inv.volume).abs() / hd_inv.volume < 0.02,
+        "quarter volume {} should be ~half of dome volume {}",
+        q_inv.volume,
+        hd_inv.volume
+    );
 }
 
 #[test]
@@ -418,9 +663,16 @@ fn sweep_unequal_segments_preserves_bisector_and_mitre_depth() {
         make_sweep_advanced(&profile, &rect_path, 1.0, 0.0, true, 2).unwrap(),
     ] {
         let inv = MeshInvariants::compute(&mesh);
-        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.genus == 1, "{inv:?}");
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.genus == 1,
+            "{inv:?}"
+        );
         // Expected volume: (6*4 - 5.9*3.9) * 0.2 = 0.198
-        assert!((inv.volume - 0.198).abs() < 1e-9, "got volume {}", inv.volume);
+        assert!(
+            (inv.volume - 0.198).abs() < 1e-9,
+            "got volume {}",
+            inv.volume
+        );
         for (ix, iy) in [(0.05, 0.05), (0.05, 3.95), (5.95, 3.95), (5.95, 0.05)] {
             assert!(
                 mesh.verts
@@ -465,8 +717,14 @@ fn tube_corner_preserves_radius_with_mitre_stretch() {
     ];
     let sq = make_tube(&sq_path, 0.2, 16, true, 1).unwrap();
     let bb = sq.aabb();
-    assert!((bb.min.x - (-0.2)).abs() < 1e-9 && (bb.min.y - (-0.2)).abs() < 1e-9, "{bb:?}");
-    assert!((bb.max.x - 2.2).abs() < 1e-9 && (bb.max.y - 2.2).abs() < 1e-9, "{bb:?}");
+    assert!(
+        (bb.min.x - (-0.2)).abs() < 1e-9 && (bb.min.y - (-0.2)).abs() < 1e-9,
+        "{bb:?}"
+    );
+    assert!(
+        (bb.max.x - 2.2).abs() < 1e-9 && (bb.max.y - 2.2).abs() < 1e-9,
+        "{bb:?}"
+    );
 
     // Open L-path: z=0 cross-section area matches uniform 0.4-wide 2m + 2m band = 1.6.
     let l_path = [
@@ -476,7 +734,11 @@ fn tube_corner_preserves_radius_with_mitre_stretch() {
     ];
     let l_tube = make_tube(&l_path, 0.2, 16, false, 2).unwrap();
     let sec = section_z(&l_tube, 0.0);
-    assert!((sec.area - 1.6).abs() < 1e-6, "got section area {}", sec.area);
+    assert!(
+        (sec.area - 1.6).abs() < 1e-6,
+        "got section area {}",
+        sec.area
+    );
 
     // Unequal segments must keep the corner ring along the 45-degree bisector (not skewed 4:1).
     let unequal = [
@@ -486,5 +748,8 @@ fn tube_corner_preserves_radius_with_mitre_stretch() {
     ];
     let u_tube = make_tube(&unequal, 0.2, 16, false, 3).unwrap();
     let u_bb = u_tube.aabb();
-    assert!((u_bb.max.x - 4.2).abs() < 1e-9 && (u_bb.min.y - (-0.2)).abs() < 1e-9, "{u_bb:?}");
+    assert!(
+        (u_bb.max.x - 4.2).abs() < 1e-9 && (u_bb.min.y - (-0.2)).abs() < 1e-9,
+        "{u_bb:?}"
+    );
 }

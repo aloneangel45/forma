@@ -3,6 +3,7 @@
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 
 /// Smallest `volume / surface_area^1.5` a solid may have; see [`MeshInvariants::compactness`].
@@ -38,6 +39,8 @@ pub struct MeshInvariants {
     pub watertight: bool,
     pub consistent_winding: bool,
     pub non_manifold_edges: usize,
+    #[serde(default)]
+    pub non_manifold_verts: usize,
     pub boundary_edges: usize,
     pub degenerate_faces: usize,
     pub nan_verts: usize,
@@ -68,8 +71,10 @@ impl MeshInvariants {
 
         // Single-pass half-edge collection, face area/tri count, and signed volume!
         let mut half_edges: Vec<(u32, u32, u32, i8)> = Vec::with_capacity(faces * 4);
+        let mut corner_count: Vec<u32> = vec![0; verts];
         let mut degenerate_faces = 0usize;
         let mut topo_invalid_faces = 0usize;
+        let mut consistent_winding = true;
         let mut tris = 0usize;
         let mut vol6 = 0.0f64;
         let mut surface_area = 0.0f64;
@@ -77,6 +82,12 @@ impl MeshInvariants {
         for (fi, f) in mesh.faces.iter().enumerate() {
             let fv = &f.verts;
             let n = fv.len();
+            if fv.iter().any(|&vi| vi >= verts) {
+                degenerate_faces += 1;
+                topo_invalid_faces += 1;
+                consistent_winding = false;
+                continue;
+            }
             if n >= 3 {
                 tris += n - 2;
                 let v0 = mesh.verts[fv[0]];
@@ -120,8 +131,20 @@ impl MeshInvariants {
                     half_edges.push((v as u32, u as u32, fi32, -1));
                 }
             }
-            if n >= 3 && face_edges < 3 {
-                topo_invalid_faces += 1;
+            if n >= 3 {
+                if face_edges < 3 {
+                    topo_invalid_faces += 1;
+                } else if face_edges == n {
+                    for &vi in fv {
+                        corner_count[vi] += 1;
+                    }
+                } else {
+                    for i in 0..n {
+                        if fv[i] != fv[(i + 1) % n] {
+                            corner_count[fv[i]] += 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -131,7 +154,6 @@ impl MeshInvariants {
         let mut edges = 0usize;
         let mut boundary_edges = 0usize;
         let mut non_manifold_edges = 0usize;
-        let mut consistent_winding = true;
 
         let mut i = 0;
         let m = half_edges.len();
@@ -168,6 +190,99 @@ impl MeshInvariants {
             i = j;
         }
 
+        // O(V + F) flat-array vertex-star (link) manifoldness check:
+        // every vertex used by >= 2 faces must have all incident corners in one edge-connected fan.
+        let mut offsets: Vec<u32> = Vec::with_capacity(verts + 1);
+        let mut acc = 0u32;
+        offsets.push(0);
+        for &c in &corner_count {
+            acc += c;
+            offsets.push(acc);
+        }
+        let mut corners: Vec<(u32, u32)> = vec![(0, 0); acc as usize];
+        let mut cursor: Vec<u32> = offsets[..verts].to_vec();
+        let mut dedup_buf: SmallVec<[usize; 8]> = SmallVec::new();
+        for f in &mesh.faces {
+            let fv = &f.verts;
+            let n = fv.len();
+            if n < 3 || fv.iter().any(|&vi| vi >= verts) {
+                continue;
+            }
+            let has_consec_dup = (0..n).any(|k| fv[k] == fv[(k + 1) % n]);
+            if !has_consec_dup {
+                for k in 0..n {
+                    let prev = fv[if k == 0 { n - 1 } else { k - 1 }] as u32;
+                    let v = fv[k];
+                    let next = fv[if k + 1 == n { 0 } else { k + 1 }] as u32;
+                    let pos = cursor[v] as usize;
+                    cursor[v] += 1;
+                    corners[pos] = (prev, next);
+                }
+            } else {
+                dedup_buf.clear();
+                for k in 0..n {
+                    if fv[k] != fv[(k + 1) % n] {
+                        dedup_buf.push(fv[k]);
+                    }
+                }
+                let dn = dedup_buf.len();
+                if dn >= 3 {
+                    for k in 0..dn {
+                        let prev = dedup_buf[if k == 0 { dn - 1 } else { k - 1 }] as u32;
+                        let v = dedup_buf[k];
+                        let next = dedup_buf[if k + 1 == dn { 0 } else { k + 1 }] as u32;
+                        let pos = cursor[v] as usize;
+                        cursor[v] += 1;
+                        corners[pos] = (prev, next);
+                    }
+                }
+            }
+        }
+
+        let mut non_manifold_verts = 0usize;
+        let mut last_corner: Vec<u32> = vec![u32::MAX; verts];
+        let mut touched_nbrs: Vec<u32> = Vec::with_capacity(32);
+        let mut v_parent: Vec<u32> = Vec::with_capacity(32);
+        for v in 0..verts {
+            let start = offsets[v] as usize;
+            let end = offsets[v + 1] as usize;
+            let deg = end - start;
+            if deg <= 1 {
+                continue;
+            }
+            let slice = &corners[start..end];
+            if deg == 2 {
+                let (a0, b0) = slice[0];
+                let (a1, b1) = slice[1];
+                if a0 != a1 && a0 != b1 && b0 != a1 && b0 != b1 {
+                    non_manifold_verts += 1;
+                }
+                continue;
+            }
+            v_parent.clear();
+            v_parent.extend(0..deg as u32);
+            touched_nbrs.clear();
+            for (ci, &(a, b)) in slice.iter().enumerate() {
+                let ci32 = ci as u32;
+                for nbr in [a, b] {
+                    let prev_c = last_corner[nbr as usize];
+                    if prev_c == u32::MAX {
+                        last_corner[nbr as usize] = ci32;
+                        touched_nbrs.push(nbr);
+                    } else {
+                        dsu_union(&mut v_parent, prev_c, ci32);
+                    }
+                }
+            }
+            for &nbr in &touched_nbrs {
+                last_corner[nbr as usize] = u32::MAX;
+            }
+            let r0 = dsu_find(&mut v_parent, 0);
+            if (1..deg).any(|ci| dsu_find(&mut v_parent, ci as u32) != r0) {
+                non_manifold_verts += 1;
+            }
+        }
+
         let mut components = 0usize;
         for fi in 0..faces as u32 {
             if dsu_find(&mut parent, fi) == fi {
@@ -181,6 +296,7 @@ impl MeshInvariants {
             && topo_invalid_faces == 0
             && boundary_edges == 0
             && non_manifold_edges == 0
+            && non_manifold_verts == 0
             && nan_verts == 0
             && consistent_winding;
         let genus = if watertight {
@@ -204,6 +320,7 @@ impl MeshInvariants {
             watertight,
             consistent_winding,
             non_manifold_edges,
+            non_manifold_verts,
             boundary_edges,
             degenerate_faces,
             nan_verts,
@@ -242,6 +359,7 @@ impl MeshInvariants {
         self.watertight
             && self.consistent_winding
             && self.non_manifold_edges == 0
+            && self.non_manifold_verts == 0
             && self.nan_verts == 0
             && !self.has_negligible_volume()
     }
@@ -280,5 +398,208 @@ impl MeshInvariants {
             s.push_str(&format!("\n  tags: {}", tag_str.join(" ")));
         }
         s
+    }
+}
+
+/// Severity of a deterministic Layer A craftsmanship lint finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LintSeverity {
+    Warn,
+    Info,
+}
+
+impl LintSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+        }
+    }
+}
+
+/// Configuration for deterministic Layer A craftsmanship lint (`forma lint` / `--critique`).
+/// Defaults use Colab Track D 0%-FPR calibrated thresholds against canonical clean CAD solids.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct LintOptions {
+    /// Minimum `(2 * vol / area) / bbox_diag` ratio before flagging paper-thin walls (default `0.005`).
+    pub wall_proxy_min: f64,
+    /// Maximum `max_dim / min_dim` ratio before flagging needle/sheet aspect ratios (default `20.0`).
+    pub aspect_max: f64,
+    /// Maximum `degenerate_faces / faces` ratio before flagging sliver faces (default `0.005`).
+    pub degen_ratio_max: f64,
+    /// Scale-relative grazing gap ceiling `0 < clearance < grazing_ratio * pair_diag` (default `5e-4`).
+    pub grazing_ratio: f64,
+    /// Opt-in advisory lint for raw un-beveled single 6-face boxes (default `false` in `--critique`, `true` when requested).
+    pub include_raw_box: bool,
+}
+
+impl Default for LintOptions {
+    fn default() -> Self {
+        Self {
+            wall_proxy_min: 0.005,
+            aspect_max: 20.0,
+            degen_ratio_max: 0.005,
+            grazing_ratio: 5e-4,
+            include_raw_box: false,
+        }
+    }
+}
+
+/// A single deterministic craftsmanship lint finding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintFinding {
+    pub severity: LintSeverity,
+    pub code: String,
+    pub part: String,
+    pub message: String,
+}
+
+/// Deterministic Layer A geometric critique & pairwise assembly contact report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintReport {
+    pub clean: bool,
+    pub findings: Vec<LintFinding>,
+    pub contacts: Vec<crate::spatial::PartContact>,
+}
+
+impl LintReport {
+    /// Compact critique string for `--critique` / `eval` output: returns `None` (0 tokens!) when clean.
+    pub fn critique_text(&self) -> Option<String> {
+        if self.findings.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(self.findings.len());
+        for f in &self.findings {
+            lines.push(format!(
+                "lint[{}|{}]: {}: {}",
+                f.severity.as_str(),
+                f.code,
+                f.part,
+                f.message
+            ));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Full formatted report for explicit `forma lint` / MCP `inspect(lint=true)` calls.
+    pub fn full_text(&self) -> String {
+        let mut lines = Vec::new();
+        if self.findings.is_empty() {
+            lines.push("OK lint: 0 findings".to_string());
+        } else {
+            lines.push(format!("LINT: {} finding(s)", self.findings.len()));
+            for f in &self.findings {
+                lines.push(format!(
+                    "- [{}|{}] {}: {}",
+                    f.severity.as_str(),
+                    f.code,
+                    f.part,
+                    f.message
+                ));
+            }
+        }
+        if !self.contacts.is_empty() {
+            let summary: Vec<String> = self
+                .contacts
+                .iter()
+                .map(|c| {
+                    if c.min_distance > 0.0 {
+                        format!("{}<->{}={}({:.4})", c.a, c.b, c.kind.as_str(), c.min_distance)
+                    } else {
+                        format!("{}<->{}={}", c.a, c.b, c.kind.as_str())
+                    }
+                })
+                .collect();
+            lines.push(format!("contacts: {}", summary.join(", ")));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Evaluate per-part deterministic craftsmanship checks (zero ML weights, <1 ms).
+pub fn lint_part_invariants(
+    name: &str,
+    inv: &MeshInvariants,
+    total_parts: usize,
+    opts: LintOptions,
+    out: &mut Vec<LintFinding>,
+) {
+    if !inv.is_valid_solid() {
+        out.push(LintFinding {
+            severity: LintSeverity::Warn,
+            code: "INVALID_SOLID".into(),
+            part: name.into(),
+            message: format!(
+                "non-manifold/open solid (WT={} CW={} NM={} B={})",
+                inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges
+            ),
+        });
+        return;
+    }
+    if inv.components > 1 {
+        out.push(LintFinding {
+            severity: LintSeverity::Warn,
+            code: "FLOATING_SHELL".into(),
+            part: name.into(),
+            message: format!(
+                "{} disconnected shells in one part (overlap/union or split into named parts)",
+                inv.components
+            ),
+        });
+    }
+    let degen_ratio = inv.degenerate_faces as f64 / inv.faces.max(1) as f64;
+    if degen_ratio > opts.degen_ratio_max {
+        out.push(LintFinding {
+            severity: LintSeverity::Warn,
+            code: "DEGENERATE_FACES".into(),
+            part: name.into(),
+            message: format!(
+                "{}/{} micro-sliver faces ({:.2}% > {:.2}%)",
+                inv.degenerate_faces,
+                inv.faces,
+                degen_ratio * 100.0,
+                opts.degen_ratio_max * 100.0
+            ),
+        });
+    }
+    let mut dims = inv.size;
+    dims.sort_by(|a, b| a.total_cmp(b));
+    let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
+    if diag > 1e-12 && inv.surface_area > 1e-18 {
+        let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;
+        if wall_proxy < opts.wall_proxy_min {
+            out.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "THIN_WALL".into(),
+                part: name.into(),
+                message: format!(
+                    "paper-thin geometry (wall_proxy={wall_proxy:.4} < {:.4})",
+                    opts.wall_proxy_min
+                ),
+            });
+        }
+    }
+    if dims[0] > 1e-12 {
+        let aspect = dims[2] / dims[0];
+        if aspect > opts.aspect_max {
+            out.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "EXTREME_ASPECT".into(),
+                part: name.into(),
+                message: format!(
+                    "extreme aspect ratio ({aspect:.1}:1 > {:.1}:1)",
+                    opts.aspect_max
+                ),
+            });
+        }
+    }
+    if opts.include_raw_box && total_parts == 1 && inv.faces == 6 && inv.verts == 8 {
+        out.push(LintFinding {
+            severity: LintSeverity::Info,
+            code: "RAW_BOX".into(),
+            part: name.into(),
+            message: "un-beveled raw 6-face CAD box (consider bevel() or feature detail)".into(),
+        });
     }
 }

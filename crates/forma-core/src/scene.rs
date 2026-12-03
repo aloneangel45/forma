@@ -1,7 +1,7 @@
 //! Transactional multi-part modeling scene with O(1) copy-on-write snapshots,
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
-use crate::boolean::{boolean_op, BoolOp};
+use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
 use crate::export::export_mesh_with_unit;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
@@ -13,15 +13,15 @@ use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SceneError {
     #[error("unknown part '{0}' (existing parts: {1})")]
     UnknownPart(String, String),
-    #[error("unknown checkpoint '{0}'")]
-    UnknownCheckpoint(String),
+    #[error("unknown checkpoint '{0}'{1}")]
+    UnknownCheckpoint(String, String),
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("scene has no parts to export")]
@@ -32,9 +32,60 @@ pub enum SceneError {
     InvariantViolation { part: String, reason: String },
 }
 
+#[derive(Debug)]
+struct CachedPart {
+    mesh: Arc<PolyMesh>,
+    inv: MeshInvariants,
+    overlap: OnceLock<OverlapCheck>,
+    self_ix: OnceLock<OverlapCheck>,
+}
+
+impl CachedPart {
+    fn new(
+        mesh: Arc<PolyMesh>,
+        inv: MeshInvariants,
+        overlap: Option<OverlapCheck>,
+        self_ix: Option<OverlapCheck>,
+    ) -> Self {
+        let overlap_cell = OnceLock::new();
+        if let Some(ov) = overlap {
+            let _ = overlap_cell.set(ov);
+        }
+        let self_ix_cell = OnceLock::new();
+        if let Some(si) = self_ix {
+            let _ = self_ix_cell.set(si);
+        }
+        Self {
+            mesh,
+            inv,
+            overlap: overlap_cell,
+            self_ix: self_ix_cell,
+        }
+    }
+
+    fn overlap_check(&self) -> OverlapCheck {
+        *self.overlap.get_or_init(|| {
+            if self.inv.components > 1 {
+                crate::boolean::check_overlapping_components(&self.mesh)
+            } else {
+                OverlapCheck::Clear
+            }
+        })
+    }
+
+    fn self_ix_check(&self) -> OverlapCheck {
+        *self.self_ix.get_or_init(|| {
+            crate::boolean::check_self_intersections(
+                &self.mesh,
+                crate::boolean::SELF_INTERSECTION_BUDGET,
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
-    parts: BTreeMap<String, Arc<PolyMesh>>,
+    parts: BTreeMap<String, Arc<CachedPart>>,
     scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     op_counter: u32,
@@ -46,6 +97,7 @@ struct SceneSnapshot {
 #[derive(Debug, Clone)]
 pub struct SceneTransaction {
     pre_snapshot: SceneSnapshot,
+    pre_revision: u64,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
 }
@@ -62,12 +114,15 @@ pub struct Observation {
 
 #[derive(Debug, Clone)]
 pub struct Scene {
-    parts: BTreeMap<String, Arc<PolyMesh>>,
+    parts: BTreeMap<String, Arc<CachedPart>>,
     scalars: BTreeMap<String, f64>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
     op_counter: u32,
+    revision: u64,
+    last_rendered_rev: Option<u64>,
+    last_exported_rev: Option<u64>,
     /// Length unit of model coordinates (default metre); declared/converted by unit-aware exporters.
     pub unit: Unit,
     pub strict_manifold: bool,
@@ -94,6 +149,9 @@ impl Scene {
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
             op_counter: 0,
+            revision: 0,
+            last_rendered_rev: None,
+            last_exported_rev: None,
             unit: Unit::default(),
             strict_manifold: false,
             allow_fs_import: true,
@@ -103,6 +161,62 @@ impl Scene {
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
         }
+    }
+
+    /// Monotonic revision counter bumped whenever scene geometry, units, or rollback/undo state mutates.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Record that the current scene revision has been visually rendered (e.g. PNG preview).
+    pub fn mark_rendered(&mut self) {
+        self.last_rendered_rev = Some(self.revision);
+    }
+
+    /// Record that the current scene revision has been exported (e.g. GLB/STEP/3MF/STL/OBJ/SVG/BLEND).
+    pub fn mark_exported(&mut self) {
+        self.last_exported_rev = Some(self.revision);
+    }
+
+    /// Revision number of the most recent recorded render, if any.
+    pub fn last_rendered_revision(&self) -> Option<u64> {
+        self.last_rendered_rev
+    }
+
+    /// Revision number of the most recent recorded export, if any.
+    pub fn last_exported_revision(&self) -> Option<u64> {
+        self.last_exported_rev
+    }
+
+    /// True if a render was previously recorded and the scene has mutated since then.
+    pub fn is_stale_since_render(&self) -> bool {
+        self.last_rendered_rev.is_some_and(|r| r < self.revision)
+    }
+
+    /// True if an export was previously recorded and the scene has mutated since then.
+    pub fn is_stale_since_export(&self) -> bool {
+        self.last_exported_rev.is_some_and(|r| r < self.revision)
+    }
+
+    /// Compact verification/export freshness summary for agents and supervising Watchers.
+    /// When `only_if_stale` is true, returns `None` unless the scene mutated after a prior render or export.
+    pub fn sync_status(&self, only_if_stale: bool) -> Option<String> {
+        let stale_r = self.is_stale_since_render();
+        let stale_e = self.is_stale_since_export();
+        if only_if_stale && !stale_r && !stale_e {
+            return None;
+        }
+        let fmt_slot = |label: &str, rev: Option<u64>| match rev {
+            None => format!("{label}=none"),
+            Some(r) if r == self.revision => format!("{label}=r{r}(ok)"),
+            Some(r) => format!("{label}=r{r}(stale)"),
+        };
+        Some(format!(
+            "sync: rev=r{} {} {}",
+            self.revision,
+            fmt_slot("render", self.last_rendered_rev),
+            fmt_slot("export", self.last_exported_rev),
+        ))
     }
 
     /// Persist a scalar variable on the scene (participates in transactional checkpoints, rollbacks, and undo).
@@ -214,10 +328,27 @@ impl Scene {
         crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
     }
 
+    /// Render a named view (`quad|front|back|right|left|top|iso`) of a single part (or last modified part) to PNG bytes.
+    pub fn render_preview_view_bytes(
+        &self,
+        part_opt: Option<&str>,
+        size: usize,
+        view: &str,
+    ) -> Result<Vec<u8>, SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
+    }
+
     /// Render a 2x2 studio quad preview PNG of ALL named parts in the scene directly to in-memory bytes.
     pub fn render_preview_scene_bytes(&self, size: usize) -> Result<Vec<u8>, SceneError> {
         let mesh = self.merged_scene_mesh()?;
         crate::render::render_quad_png_bytes(&mesh, size).map_err(SceneError::OpFailed)
+    }
+
+    /// Render a named view (`quad|front|back|right|left|top|iso`) of ALL named parts in the scene to PNG bytes.
+    pub fn render_preview_scene_view_bytes(&self, size: usize, view: &str) -> Result<Vec<u8>, SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
     }
 
     pub fn export_blueprint_svg(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
@@ -252,7 +383,7 @@ impl Scene {
         let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
             .parts
             .iter()
-            .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
+            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
             .collect();
         crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, self.unit).map_err(SceneError::OpFailed)
     }
@@ -298,7 +429,24 @@ impl Scene {
     pub fn get_part(&self, name: &str) -> Result<&Arc<PolyMesh>, SceneError> {
         self.parts
             .get(name)
+            .map(|entry| &entry.mesh)
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+    }
+
+    /// Return cached `MeshInvariants` for a named part without recomputing.
+    pub fn get_invariants(&self, name: &str) -> Result<&MeshInvariants, SceneError> {
+        self.parts
+            .get(name)
+            .map(|entry| &entry.inv)
+            .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+    }
+
+    /// Snapshot cached `MeshInvariants` for all named parts without recomputing.
+    pub fn invariants_map(&self) -> BTreeMap<String, MeshInvariants> {
+        self.parts
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.inv.clone()))
+            .collect()
     }
 
     fn capture_snapshot(&self) -> SceneSnapshot {
@@ -314,12 +462,16 @@ impl Scene {
     pub fn begin_transaction(&self) -> SceneTransaction {
         SceneTransaction {
             pre_snapshot: self.capture_snapshot(),
+            pre_revision: self.revision,
             snapshots: self.snapshots.clone(),
             undo_stack: self.undo_stack.clone(),
         }
     }
 
     pub fn commit_transaction(&mut self, tx: SceneTransaction) {
+        if self.revision > tx.pre_revision || self.unit != tx.pre_snapshot.unit {
+            self.revision = tx.pre_revision + 1;
+        }
         // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
         // (e.g. standalone `eval("undo()")`), in which case preserve the user's explicit undo.
         if self.undo_stack.len() >= tx.undo_stack.len() {
@@ -335,6 +487,7 @@ impl Scene {
         self.scalars = tx.pre_snapshot.scalars;
         self.last_modified = tx.pre_snapshot.last_modified;
         self.op_counter = tx.pre_snapshot.op_counter;
+        self.revision = tx.pre_revision;
         self.unit = tx.pre_snapshot.unit;
         self.snapshots = tx.snapshots;
         self.undo_stack = tx.undo_stack;
@@ -361,16 +514,21 @@ impl Scene {
     }
 
     pub fn rollback(&mut self, name: &str) -> Result<(), SceneError> {
-        let snap = self
-            .snapshots
-            .get(name)
-            .cloned()
-            .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
+        let snap = self.snapshots.get(name).cloned().ok_or_else(|| {
+            let avail = if self.snapshots.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<&str> = self.snapshots.keys().map(String::as_str).collect();
+                format!(" (existing checkpoints: {})", names.join(", "))
+            };
+            SceneError::UnknownCheckpoint(name.to_string(), avail)
+        })?;
         self.push_undo();
         self.parts = snap.parts;
         self.scalars = snap.scalars;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
+        self.revision += 1;
         self.unit = snap.unit;
         self.query_notes.clear();
         self.eval_warnings.clear();
@@ -383,6 +541,7 @@ impl Scene {
         self.scalars = snap.scalars;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
+        self.revision += 1;
         self.unit = snap.unit;
         self.query_notes.clear();
         self.eval_warnings.clear();
@@ -408,6 +567,12 @@ impl Scene {
             mesh.flip_winding();
             inv = MeshInvariants::compute(&mesh);
         }
+        let mut cached_overlap = if inv.components <= 1 {
+            Some(OverlapCheck::Clear)
+        } else {
+            None
+        };
+        let mut cached_self_ix = None;
         if self.strict_manifold {
             if mesh.faces.is_empty() {
                 return Err(SceneError::InvariantViolation {
@@ -442,9 +607,9 @@ impl Scene {
             let overlap = if inv.components > 1 {
                 crate::boolean::check_overlapping_components(&mesh)
             } else {
-                crate::boolean::OverlapCheck::Clear
+                OverlapCheck::Clear
             };
-            if overlap == crate::boolean::OverlapCheck::Overlap {
+            if overlap == OverlapCheck::Overlap {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -453,7 +618,7 @@ impl Scene {
                     ),
                 });
             }
-            if overlap == crate::boolean::OverlapCheck::Unverified {
+            if overlap == OverlapCheck::Unverified {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -462,15 +627,18 @@ impl Scene {
                     ),
                 });
             }
+            cached_overlap = Some(overlap);
             match crate::boolean::check_self_intersections(&mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
-                crate::boolean::OverlapCheck::Clear => {}
-                crate::boolean::OverlapCheck::Overlap => {
+                OverlapCheck::Clear => {
+                    cached_self_ix = Some(OverlapCheck::Clear);
+                }
+                OverlapCheck::Overlap => {
                     return Err(SceneError::InvariantViolation {
                         part: name,
                         reason: "self-intersecting surface (faces of one shell pass through each other)".into(),
                     });
                 }
-                crate::boolean::OverlapCheck::Unverified => {
+                OverlapCheck::Unverified => {
                     return Err(SceneError::InvariantViolation {
                         part: name,
                         reason: "self-intersection check exceeded its work budget (mesh too dense to verify; simplify or run without --strict)".into(),
@@ -480,7 +648,14 @@ impl Scene {
         }
         self.last_modified = Some(name.clone());
         self.scalars.remove(&name);
-        self.parts.insert(name, Arc::new(mesh));
+        let entry = Arc::new(CachedPart::new(
+            Arc::new(mesh),
+            inv.clone(),
+            cached_overlap,
+            cached_self_ix,
+        ));
+        self.parts.insert(name, entry);
+        self.revision += 1;
         Ok(inv)
     }
 
@@ -495,6 +670,7 @@ impl Scene {
                 if self.last_modified.as_deref() == Some(name) {
                     self.last_modified = self.parts.keys().next_back().cloned();
                 }
+                self.revision += 1;
             })
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
     }
@@ -720,9 +896,9 @@ impl Scene {
             return Err(SceneError::EmptyScene);
         }
         let mut iter = self.parts.values();
-        let mut out = (**iter.next().unwrap()).clone();
+        let mut out = (*iter.next().unwrap().mesh).clone();
         for p in iter {
-            out.append_mesh(p);
+            out.append_mesh(&p.mesh);
         }
         Ok(out)
     }
@@ -733,13 +909,26 @@ impl Scene {
             return Ok((**self.get_part(p)?).clone());
         }
         if let Some(last) = self.last_part_name() {
-            return Ok((**self.parts.get(last).unwrap()).clone());
+            return Ok((*self.parts.get(last).unwrap().mesh).clone());
         }
         self.merged_scene_mesh()
     }
 
     pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
-        let mesh = self.merged_mesh(part_opt)?;
+        if let Some(p) = part_opt {
+            let entry = self
+                .parts
+                .get(p)
+                .ok_or_else(|| SceneError::UnknownPart(p.to_string(), self.part_list_str()))?;
+            export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
+            return Ok(entry.inv.clone());
+        }
+        if let Some(last) = self.last_part_name() {
+            let entry = self.parts.get(last).unwrap();
+            export_mesh_with_unit(&entry.mesh, path, self.unit).map_err(SceneError::OpFailed)?;
+            return Ok(entry.inv.clone());
+        }
+        let mesh = self.merged_scene_mesh()?;
         export_mesh_with_unit(&mesh, path, self.unit).map_err(SceneError::OpFailed)?;
         Ok(MeshInvariants::compute(&mesh))
     }
@@ -748,59 +937,96 @@ impl Scene {
     pub fn observe(&self, elapsed_ms: f64, prev: Option<&BTreeMap<String, MeshInvariants>>) -> Observation {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
-        let mut lines = Vec::new();
-        if self.unit == Unit::default() {
-            lines.push(format!("OK [{elapsed_ms:.2}ms] parts={}", self.parts.len()));
-        } else {
-            lines.push(format!("OK [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit));
-        }
+        let mut lines = vec![String::new()];
 
         let mut all_manifold = true;
-        for (name, mesh) in &self.parts {
-            let inv = MeshInvariants::compute(mesh);
+        let collapse_unchanged = prev.is_some() && self.parts.len() > 2;
+        let mut unchanged_names: Vec<&str> = Vec::new();
+        for (name, entry) in &self.parts {
+            let inv = &entry.inv;
+            let mut part_has_issue = false;
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
                 all_manifold = false;
+                part_has_issue = true;
                 warnings.push(format!(
                     "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
-            let overlap = if inv.components > 1 {
-                crate::boolean::check_overlapping_components(mesh)
-            } else {
-                crate::boolean::OverlapCheck::Clear
-            };
-            if overlap == crate::boolean::OverlapCheck::Overlap {
+            let overlap = entry.overlap_check();
+            if overlap == OverlapCheck::Overlap {
                 all_manifold = false;
+                part_has_issue = true;
                 warnings.push(format!(
                     "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
                     inv.components
                 ));
             }
-            if overlap == crate::boolean::OverlapCheck::Unverified {
+            if overlap == OverlapCheck::Unverified {
+                part_has_issue = true;
                 warnings.push(format!(
-                    "part '{name}': shell overlap check skipped, work budget exceeded ({} shells too densely interleaved to verify)",
+                    "part '{name}': shell overlap check unverified (work budget exceeded; {} shells too densely interleaved to verify)",
                     inv.components
                 ));
             }
-            if overlap == crate::boolean::OverlapCheck::Clear {
-                match crate::boolean::check_self_intersections(mesh, crate::boolean::SELF_INTERSECTION_BUDGET) {
-                    crate::boolean::OverlapCheck::Clear => {}
-                    crate::boolean::OverlapCheck::Overlap => {
+            if overlap != OverlapCheck::Overlap {
+                match entry.self_ix_check() {
+                    OverlapCheck::Clear => {}
+                    OverlapCheck::Overlap => {
                         all_manifold = false;
+                        part_has_issue = true;
                         warnings.push(format!("part '{name}' has a self-intersecting surface (faces pass through each other)"));
                     }
-                    crate::boolean::OverlapCheck::Unverified => {
-                        warnings.push(format!("part '{name}': self-intersection check skipped, work budget exceeded"));
+                    OverlapCheck::Unverified => {
+                        part_has_issue = true;
+                        warnings.push(format!("part '{name}': self-intersection check unverified (work budget exceeded)"));
                     }
                 }
             }
             if inv.degenerate_faces > 0 {
+                part_has_issue = true;
                 warnings.push(format!("part '{name}' has {} micro-sliver faces", inv.degenerate_faces));
             }
-            lines.push(inv.summary_line(name));
-            invs.insert(name.clone(), inv);
+            let part_changed = match prev.and_then(|pm| pm.get(name)) {
+                None => true,
+                Some(old) => {
+                    (inv.volume - old.volume).abs() > 1e-4
+                        || inv.faces != old.faces
+                        || inv.verts != old.verts
+                        || inv.components != old.components
+                        || (0..3).any(|k| {
+                            (inv.bbox_min[k] - old.bbox_min[k]).abs() > 1e-5
+                                || (inv.bbox_max[k] - old.bbox_max[k]).abs() > 1e-5
+                        })
+                }
+            };
+            if collapse_unchanged && !part_changed && !part_has_issue {
+                unchanged_names.push(name.as_str());
+            } else {
+                lines.push(inv.summary_line(name));
+            }
+            invs.insert(name.clone(), inv.clone());
         }
+        if !unchanged_names.is_empty() {
+            const MAX_LISTED: usize = 12;
+            let preview = if unchanged_names.len() <= MAX_LISTED {
+                unchanged_names.join(", ")
+            } else {
+                format!(
+                    "{}, +{} more",
+                    unchanged_names[..MAX_LISTED].join(", "),
+                    unchanged_names.len() - MAX_LISTED
+                )
+            };
+            lines.push(format!("unchanged({}): {} (all WT=ok)", unchanged_names.len(), preview));
+        }
+
+        let status = if all_manifold { "OK" } else { "ERR" };
+        lines[0] = if self.unit == Unit::default() {
+            format!("{status} [{elapsed_ms:.2}ms] parts={}", self.parts.len())
+        } else {
+            format!("{status} [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit)
+        };
 
         let mut diff_parts = Vec::new();
         if let Some(prev_map) = prev {
@@ -831,6 +1057,9 @@ impl Scene {
         for note in &self.query_notes {
             lines.push(format!("query: {note}"));
         }
+        if let Some(sync) = self.sync_status(true) {
+            lines.push(sync);
+        }
 
         Observation {
             ok: all_manifold,
@@ -840,5 +1069,127 @@ impl Scene {
             warnings,
             text: lines.join("\n"),
         }
+    }
+
+    /// Return a compact invariant & tag report for a single named part (on-demand drill-down).
+    pub fn observe_part(&self, name: &str) -> Result<String, SceneError> {
+        let entry = self
+            .parts
+            .get(name)
+            .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))?;
+        let mut lines = vec![entry.inv.summary_line(name)];
+        if self.unit != Unit::default() {
+            lines.push(format!("unit={}", self.unit));
+        }
+        if let Some(sync) = self.sync_status(false) {
+            lines.push(sync);
+        }
+        Ok(lines.join("\n"))
+    }
+
+    /// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly contact graph.
+    pub fn lint(&self, opts: crate::invariants::LintOptions) -> crate::invariants::LintReport {
+        use crate::invariants::{lint_part_invariants, LintFinding, LintReport, LintSeverity};
+        use crate::spatial::{classify_contact, ContactKind, PartContact};
+
+        let mut findings: Vec<LintFinding> = Vec::new();
+        let total_parts = self.parts.len();
+        for (name, entry) in &self.parts {
+            lint_part_invariants(name, &entry.inv, total_parts, opts, &mut findings);
+        }
+
+        // Pairwise assembly contact graph (bounded to <= 64 parts to keep lint < 5 ms).
+        let mut contacts: Vec<PartContact> = Vec::new();
+        if total_parts >= 2 && total_parts <= 64 {
+            let entries: Vec<(&String, &Arc<CachedPart>)> = self.parts.iter().collect();
+            for i in 0..entries.len() {
+                for j in (i + 1)..entries.len() {
+                    let (na, ea) = entries[i];
+                    let (nb, eb) = entries[j];
+                    let (kind, dist) = classify_contact(&ea.mesh, &eb.mesh, opts.grazing_ratio);
+                    if kind != ContactKind::Disjoint {
+                        contacts.push(PartContact {
+                            a: na.clone(),
+                            b: nb.clone(),
+                            kind,
+                            min_distance: dist,
+                        });
+                    }
+                    match kind {
+                        ContactKind::Intersecting => findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "PART_INTERSECTION".into(),
+                            part: format!("{na}<->{nb}"),
+                            message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                        }),
+                        ContactKind::NearGap => findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "GRAZING_GAP".into(),
+                            part: format!("{na}<->{nb}"),
+                            message: format!(
+                                "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
+                            ),
+                        }),
+                        ContactKind::FlushContact | ContactKind::Disjoint => {}
+                    }
+                }
+            }
+        }
+
+        LintReport {
+            clean: findings.is_empty(),
+            findings,
+            contacts,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_part_persists_across_snapshots_and_unverified_still_checks_self_ix() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        let entry_ptr = Arc::clone(s.parts.get("a").unwrap());
+        assert_eq!(entry_ptr.overlap.get(), Some(&OverlapCheck::Clear));
+        assert_eq!(entry_ptr.self_ix.get(), Some(&OverlapCheck::Clear));
+
+        s.checkpoint("v1");
+        s.add_box("a", 4.0, 4.0, 4.0, Vec3::ZERO).unwrap();
+        assert!(!Arc::ptr_eq(&entry_ptr, s.parts.get("a").unwrap()));
+        s.rollback("v1").unwrap();
+        assert!(Arc::ptr_eq(&entry_ptr, s.parts.get("a").unwrap()));
+
+        // Simulate an Unverified multi-shell overlap alongside a self-intersecting single shell:
+        // observe() must NOT skip self_ix_check() when overlap is Unverified.
+        let mut m = primitives::make_box(2.0, 2.0, 2.0, 1);
+        let corner = m
+            .verts
+            .iter()
+            .position(|v| v.x > 0.0 && v.y > 0.0 && v.z > 0.0)
+            .unwrap();
+        m.verts[corner] = Vec3::new(-3.0, -3.0, -0.2);
+        let inv = MeshInvariants::compute(&m);
+        let entry = Arc::new(CachedPart::new(
+            Arc::new(m),
+            inv,
+            Some(OverlapCheck::Unverified),
+            None,
+        ));
+        let mut s2 = Scene::new();
+        s2.parts.insert("bad".into(), entry);
+        let obs = s2.observe(1.0, None);
+        assert!(!obs.ok, "self-intersection must mark ok=false even when overlap is Unverified");
+        assert!(obs.text.starts_with("ERR [1.00ms]"), "obs.text={}", obs.text);
+        assert!(obs.warnings.iter().any(|w| w.contains("unverified")), "{:?}", obs.warnings);
+        assert!(obs.warnings.iter().any(|w| w.contains("self-intersecting")), "{:?}", obs.warnings);
+        assert_eq!(
+            s2.parts.get("bad").unwrap().self_ix.get(),
+            Some(&OverlapCheck::Overlap),
+            "self_ix result should be cached after observe()"
+        );
     }
 }
