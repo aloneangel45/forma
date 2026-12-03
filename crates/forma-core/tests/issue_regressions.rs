@@ -399,3 +399,92 @@ fn revolve_rejects_negative_and_non_finite_radii() {
     assert!(make_revolve(&[(0.0, 0.0), (1.0, f64::INFINITY), (0.5, 1.0)], 32, 1).is_err());
     assert!(make_revolve(&[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0), (0.0, 1.0)], 32, 1).is_ok());
 }
+
+#[test]
+fn sweep_unequal_segments_preserves_bisector_and_mitre_depth() {
+    use forma_core::curves::make_sweep_advanced;
+    use forma_core::primitives::make_sweep;
+
+    let profile = [(0.0, 0.0), (0.05, 0.0), (0.05, -0.2), (0.0, -0.2)];
+    let rect_path = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 4.0, 0.0),
+        Vec3::new(6.0, 4.0, 0.0),
+        Vec3::new(6.0, 0.0, 0.0),
+    ];
+
+    for mesh in [
+        make_sweep(&profile, &rect_path, true, 1).unwrap(),
+        make_sweep_advanced(&profile, &rect_path, 1.0, 0.0, true, 2).unwrap(),
+    ] {
+        let inv = MeshInvariants::compute(&mesh);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.genus == 1, "{inv:?}");
+        // Expected volume: (6*4 - 5.9*3.9) * 0.2 = 0.198
+        assert!((inv.volume - 0.198).abs() < 1e-9, "got volume {}", inv.volume);
+        for (ix, iy) in [(0.05, 0.05), (0.05, 3.95), (5.95, 3.95), (5.95, 0.05)] {
+            assert!(
+                mesh.verts
+                    .iter()
+                    .any(|v| (v.x - ix).abs() < 1e-9 && (v.y - iy).abs() < 1e-9),
+                "expected inner corner vertex near ({ix}, {iy})"
+            );
+        }
+    }
+
+    // Open unequal-segment 90-degree L-path: corner must sit on the 45-degree bisector.
+    let open_path = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(4.0, 0.0, 0.0),
+        Vec3::new(4.0, 1.0, 0.0),
+    ];
+    let open_mesh = make_sweep_advanced(&profile, &open_path, 1.0, 0.0, false, 3).unwrap();
+    let inv = MeshInvariants::compute(&open_mesh);
+    assert!(inv.is_valid_solid(), "{inv:?}");
+    // Tangent +X has normal = (+X) x (+Z) = -Y, so px=+0.05 offsets outside the CCW turn to (4.05, -0.05).
+    assert!(
+        open_mesh
+            .verts
+            .iter()
+            .any(|v| (v.x - 4.05).abs() < 1e-9 && (v.y - (-0.05)).abs() < 1e-9),
+        "open unequal-segment corner must maintain 0.05 mitre offset on both legs: {:?}",
+        open_mesh.verts
+    );
+}
+
+#[test]
+fn tube_corner_preserves_radius_with_mitre_stretch() {
+    use forma_core::primitives::make_tube;
+    use forma_core::spatial::section_z;
+
+    // Closed 2x2 square with r=0.2 must reach [-0.2, -0.2]..[2.2, 2.2] via sqrt(2) mitre stretch.
+    let sq_path = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(2.0, 2.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+    ];
+    let sq = make_tube(&sq_path, 0.2, 16, true, 1).unwrap();
+    let bb = sq.aabb();
+    assert!((bb.min.x - (-0.2)).abs() < 1e-9 && (bb.min.y - (-0.2)).abs() < 1e-9, "{bb:?}");
+    assert!((bb.max.x - 2.2).abs() < 1e-9 && (bb.max.y - 2.2).abs() < 1e-9, "{bb:?}");
+
+    // Open L-path: z=0 cross-section area matches uniform 0.4-wide 2m + 2m band = 1.6.
+    let l_path = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(2.0, 2.0, 0.0),
+    ];
+    let l_tube = make_tube(&l_path, 0.2, 16, false, 2).unwrap();
+    let sec = section_z(&l_tube, 0.0);
+    assert!((sec.area - 1.6).abs() < 1e-6, "got section area {}", sec.area);
+
+    // Unequal segments must keep the corner ring along the 45-degree bisector (not skewed 4:1).
+    let unequal = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(4.0, 0.0, 0.0),
+        Vec3::new(4.0, 1.0, 0.0),
+    ];
+    let u_tube = make_tube(&unequal, 0.2, 16, false, 3).unwrap();
+    let u_bb = u_tube.aabb();
+    assert!((u_bb.max.x - 4.2).abs() < 1e-9 && (u_bb.min.y - (-0.2)).abs() < 1e-9, "{u_bb:?}");
+}

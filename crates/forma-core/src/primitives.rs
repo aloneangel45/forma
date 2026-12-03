@@ -323,54 +323,18 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     let points: &[Vec3] = &cleaned;
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
-    let mut tangents = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = if closed {
-            points[(i + 1) % n] - points[(i + n - 1) % n]
-        } else if i == 0 {
-            points[1] - points[0]
-        } else if i == n - 1 {
-            points[n - 1] - points[n - 2]
-        } else {
-            points[i + 1] - points[i - 1]
-        };
-        let tn = t.normalized();
-        if tn.len_sq() < 1e-12 {
-            return Err("tube contains duplicate adjacent points".into());
-        }
-        tangents.push(tn);
-    }
-
-    // Initial frame
-    let mut normal = if tangents[0].y.abs() < 0.9 {
-        tangents[0].cross(Vec3::Y).normalized()
-    } else {
-        tangents[0].cross(Vec3::X).normalized()
-    };
-    let mut binormal = tangents[0].cross(normal).normalized();
+    let frames = build_mitred_path_frames(points, closed, false, "tube contains duplicate adjacent points")?;
 
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(n);
 
-    for i in 0..n {
-        if i > 0 {
-            let t_prev = tangents[i - 1];
-            let t_curr = tangents[i];
-            let axis = t_prev.cross(t_curr);
-            let sin_a = axis.len();
-            if sin_a > 1e-9 {
-                let ax = axis / sin_a;
-                let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                let ang = sin_a.atan2(cos_a);
-                normal = rodrigues(normal, ax, ang).normalized();
-                binormal = t_curr.cross(normal).normalized();
-            }
-        }
+    for (i, frame) in frames.iter().enumerate() {
         let mut ring = Vec::with_capacity(ring_segs);
         for j in 0..ring_segs {
             let a = 2.0 * PI * (j as f64) / (ring_segs as f64);
             let (s, c) = a.sin_cos();
-            let p = points[i] + normal * (radius * c) + binormal * (radius * s);
+            let offset = frame.normal * (radius * c) + frame.binormal * (radius * s);
+            let p = points[i] + frame.apply_mitre(offset);
             ring.push(m.add_vert(p));
         }
         rings.push(ring);
@@ -723,50 +687,20 @@ pub fn make_sweep(
     };
 
     let n = path.len();
-    let mut tangents = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = if closed {
-            path[(i + 1) % n] - path[(i + n - 1) % n]
-        } else if i == 0 {
-            path[1] - path[0]
-        } else if i == n - 1 {
-            path[n - 1] - path[n - 2]
-        } else {
-            path[i + 1] - path[i - 1]
-        };
-        let tn = t.normalized();
-        if tn.len_sq() < 1e-12 {
-            return Err("sweep path contains duplicate adjacent points".into());
-        }
-        tangents.push(tn);
-    }
-
-    let mut normal = if tangents[0].z.abs() < 0.9 {
-        tangents[0].cross(Vec3::Z).normalized()
-    } else {
-        tangents[0].cross(Vec3::X).normalized()
-    };
-    let mut binormal = tangents[0].cross(normal).normalized();
+    let frames = build_mitred_path_frames(
+        path,
+        closed,
+        true,
+        "sweep path contains duplicate adjacent points",
+    )?;
 
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(n);
-    for i in 0..n {
-        if i > 0 {
-            let t_prev = tangents[i - 1];
-            let t_curr = tangents[i];
-            let axis = t_prev.cross(t_curr);
-            let sin_a = axis.len();
-            if sin_a > 1e-9 {
-                let ax = axis / sin_a;
-                let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                let ang = sin_a.atan2(cos_a);
-                normal = rodrigues(normal, ax, ang).normalized();
-                binormal = t_curr.cross(normal).normalized();
-            }
-        }
+    for (i, frame) in frames.iter().enumerate() {
         let mut ring = Vec::with_capacity(np);
         for &(px, py) in &prof {
-            let p = path[i] + normal * px + binormal * py;
+            let offset = frame.normal * px + frame.binormal * py;
+            let p = path[i] + frame.apply_mitre(offset);
             ring.push(m.add_vert(p));
         }
         rings.push(ring);
@@ -1067,6 +1001,119 @@ pub fn make_gear(
     } else {
         make_extrude_2d(&profile, -hz, hz, op_id)
     }
+}
+
+const MIN_MITRE_COS: f64 = 0.05;
+
+pub(crate) struct PathFrame {
+    pub(crate) normal: Vec3,
+    pub(crate) binormal: Vec3,
+    mitre_dir: Option<Vec3>,
+    mitre_extra: f64,
+}
+
+impl PathFrame {
+    #[inline]
+    pub(crate) fn apply_mitre(&self, offset: Vec3) -> Vec3 {
+        match self.mitre_dir {
+            Some(d) => offset + d * (offset.dot(d) * self.mitre_extra),
+            None => offset,
+        }
+    }
+}
+
+/// Build parallel-transported cross-section frames along `path` using unit-segment
+/// angle bisectors and in-plane `1 / cos(theta/2)` mitre scaling at corners.
+pub(crate) fn build_mitred_path_frames(
+    path: &[Vec3],
+    closed: bool,
+    prefer_z_up: bool,
+    dup_err: &str,
+) -> Result<Vec<PathFrame>, String> {
+    let n = path.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let mut seg_dirs = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let seg = path[(i + 1) % n] - path[i];
+        if seg.len_sq() < 1e-12 {
+            return Err(dup_err.into());
+        }
+        seg_dirs.push(seg.normalized());
+    }
+
+    let mut tangents = Vec::with_capacity(n);
+    let mut mitres: Vec<Option<(Vec3, f64)>> = Vec::with_capacity(n);
+    for i in 0..n {
+        if !closed && i == 0 {
+            tangents.push(seg_dirs[0]);
+            mitres.push(None);
+        } else if !closed && i == n - 1 {
+            tangents.push(seg_dirs[n - 2]);
+            mitres.push(None);
+        } else {
+            let d_in = seg_dirs[(i + n - 1) % n];
+            let d_out = seg_dirs[i];
+            let sum = d_in + d_out;
+            if sum.len_sq() < 1e-12 {
+                // Exact 180-degree reversal has no well-defined bisector; avoid zero vector.
+                tangents.push(d_in);
+                mitres.push(None);
+            } else {
+                let t = sum.normalized();
+                let cos_half = d_in.dot(t).clamp(MIN_MITRE_COS, 1.0);
+                let diff = d_out - d_in;
+                let mitre = if diff.len_sq() > 1e-12 && cos_half < 1.0 - 1e-12 {
+                    Some((diff.normalized(), 1.0 / cos_half - 1.0))
+                } else {
+                    None
+                };
+                tangents.push(t);
+                mitres.push(mitre);
+            }
+        }
+    }
+
+    let ref_axis = if prefer_z_up {
+        if tangents[0].z.abs() < 0.9 {
+            Vec3::Z
+        } else {
+            Vec3::X
+        }
+    } else if tangents[0].y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let mut normal = tangents[0].cross(ref_axis).normalized();
+    let mut binormal = tangents[0].cross(normal).normalized();
+
+    let mut frames = Vec::with_capacity(n);
+    for i in 0..n {
+        if i > 0 {
+            let t_prev = tangents[i - 1];
+            let t_curr = tangents[i];
+            let axis = t_prev.cross(t_curr);
+            let sin_a = axis.len();
+            if sin_a > 1e-9 {
+                let ax = axis / sin_a;
+                let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
+                let ang = sin_a.atan2(cos_a);
+                normal = rodrigues(normal, ax, ang).normalized();
+                binormal = t_curr.cross(normal).normalized();
+            }
+        }
+        let (mitre_dir, mitre_extra) = match mitres[i] {
+            Some((d, extra)) => (Some(d), extra),
+            None => (None, 0.0),
+        };
+        frames.push(PathFrame {
+            normal,
+            binormal,
+            mitre_dir,
+            mitre_extra,
+        });
+    }
+    Ok(frames)
 }
 
 fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
